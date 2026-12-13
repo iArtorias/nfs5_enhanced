@@ -68,6 +68,7 @@ namespace nfs5
         std::int64_t m_LastRumbleSend = 0;
         std::atomic<std::uint32_t> m_RumbleAck = 0;
         std::atomic<std::uint32_t> m_RumbleRequest = 0;
+        bool m_EscapeKeyDown = false;
 
         // Index of the virtual device in the game list, '-1' while not inserted.
         int m_VirtualIndex = -1;

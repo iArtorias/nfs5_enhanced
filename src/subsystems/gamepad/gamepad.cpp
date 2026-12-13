@@ -75,7 +75,6 @@ namespace nfs5
             { "Controller.ResetCar", BINDING_BUTTON, 3, 0 }, // Y, Triangle.
             { "Controller.ShiftUp", BINDING_BUTTON, 7, 0 }, // Right shoulder.
             { "Controller.ShiftDown", BINDING_BUTTON, 8, 0 }, // Left shoulder.
-            { "Controller.Pause", BINDING_BUTTON, 6, 0 }, // Start, Options.
         };
 
         using FindAccessorFn = void * (__cdecl *)(const char * name);
@@ -117,6 +116,27 @@ namespace nfs5
         )
         {
             return 1u << button;
+        }
+
+
+        bool SetEscapeKeyState(
+            bool pressed
+        )
+        {
+            if (pressed)
+            {
+                HWND window = ::GetForegroundWindow();
+                DWORD process = 0;
+
+                if (window == nullptr || ::GetWindowThreadProcessId( window, &process ) == 0 || process != ::GetCurrentProcessId())
+                    return false;
+            }
+
+            INPUT input = {};
+            input.type = INPUT_KEYBOARD;
+            input.ki.wScan = 0x01;
+            input.ki.dwFlags = KEYEVENTF_SCANCODE | (pressed ? 0 : KEYEVENTF_KEYUP);
+            return ::SendInput( 1, &input, sizeof( input ) ) == 1;
         }
 
 
@@ -542,6 +562,13 @@ namespace nfs5
         {
             return pad.m_Id == m_ActiveId;
         } );
+        const bool start_down = active != m_Pads.end() &&
+            (active->m_Buttons & Bit( SDL_GAMEPAD_BUTTON_START )) != 0 && IsGameActive();
+
+        if (start_down != m_EscapeKeyDown && SetEscapeKeyState( start_down ))
+        {
+            m_EscapeKeyDown = start_down;
+        }
 
         if (active != m_Pads.end())
         {
@@ -723,6 +750,12 @@ namespace nfs5
             const std::int64_t now = QpcNow();
             UpdatePads( now );
             UpdateRumble( now );
+        }
+
+        if (m_EscapeKeyDown)
+        {
+            SetEscapeKeyState( false );
+            m_EscapeKeyDown = false;
         }
 
         for (OpenPad & pad : m_Pads)
