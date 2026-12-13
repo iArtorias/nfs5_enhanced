@@ -276,6 +276,11 @@ namespace dx11z
         bool m_FocusPatched = false;
         HWND m_SubclassedWindow = nullptr;
         int m_TraceLines = 0;
+        // '[Dx11] MenuFlipFix': the game puts the texture coordinates of mirrored menu pictures half a texel off; point sampled
+        // above 640x480 the last pixel row then shows the next atlas texel (thin lines, gaps). 1 = shift them back.
+        bool m_ConfigMenuFlipFix = true;
+        unsigned m_MenuFlipFixed = 0; // triangles shifted, logged at 1, 10, 100 ...
+        std::vector<std::uint8_t> m_MenuFlipMarks; // per batch corner: bit 0 shift u, bit 1 shift v
         std::uint32_t m_FlipCount = 0;
 
         // Pipeline objects.
@@ -574,6 +579,7 @@ namespace dx11z
         );
 
         void Flush();
+        void MenuFlipFix(); // '[Dx11] MenuFlipFix', from Flush
 
         void BeginBatch(
             Primitive primitive,

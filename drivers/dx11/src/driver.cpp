@@ -1384,10 +1384,12 @@ namespace dx11z
         m_ConfigMovieFill = ::GetPrivateProfileIntA( "Dx11", "MovieFill", 1, ini.c_str() ) != 0;
         m_MovieSharpness = static_cast<float>(std::clamp( static_cast<int>(::GetPrivateProfileIntA( "Dx11", "MovieSharpness", 33, ini.c_str() )), 0, 100 )) / 100.0f;
         m_TraceLines = static_cast<int>(::GetPrivateProfileIntA( "Dx11", "Trace", 0, ini.c_str() ));
+        m_ConfigMenuFlipFix = ::GetPrivateProfileIntA( "Dx11", "MenuFlipFix", 1, ini.c_str() ) != 0;
 
         Log( "Config ResolutionScale %d Antialiasing %d Anisotropy %d WindowMode %d Window %dx%d", m_ConfigScale, m_ConfigSamples, m_ConfigAnisotropy,
             m_ConfigWindowMode, m_ConfigWindowWidth, m_ConfigWindowHeight );
         Log( "Config VSync %d MinimizeOnFocusLoss %d FogEnabled %d", m_ConfigVsync ? 1 : 0, m_ConfigMinimize ? 1 : 0, m_ConfigFogEnabled ? 1 : 0 );
+        Log( "Config MenuFlipFix %d", m_ConfigMenuFlipFix ? 1 : 0 );
     }
 
     void Driver::MakeDpiAware()
@@ -4014,6 +4016,134 @@ namespace dx11z
     }
 
 
+    // Menu pictures drawn mirrored get texture coordinates half a texel off along the mirrored axis (measured: plain
+    // u 187.0 ... 251.0, mirrored 250.5 ... 186.5). Point sampled above 640x480 the last render pixel of such a picture hits
+    // the texel next to it in the game's atlas, usually transparent: a thin line or gap of the background shows. Mirrored
+    // triangles whose coordinate sits on half a texel are shifted by +0.5 texel, so they sample like the plain ones.
+    void Driver::MenuFlipFix()
+    {
+        constexpr std::uintptr_t FRONT_END = 0x0065B928; // src/game/addresses.h
+        if (m_BatchPrimitive != Primitive::TRIANGLES || *reinterpret_cast<const std::uint32_t *>(FRONT_END) == 0)
+            return;
+        const Texture * texture = m_Bound[0] != nullptr ? m_Bound[0] : m_Bound[1];
+        if (texture == nullptr || texture->m_Width <= 0 || texture->m_Height <= 0)
+            return;
+        const auto & stage = m_D3D.m_Stage[static_cast<std::size_t>(texture->m_Stage)];
+        if (stage[tss::MAGFILTER] != 1 || stage[tss::MINFILTER] != 1)
+            return;
+
+        // The menu sends each picture as two triangles (six corners, measured). Each triangle is checked alone: right angled and
+        // axis aligned, every corner on the low or high edge of the axis, the same coordinate along an edge. Corners shared by
+        // two triangles are shifted once.
+        const std::size_t count = m_BatchVertices.size();
+        if (m_BatchIndices.size() % 3 != 0)
+            return;
+        const float size[2] = { static_cast<float>(texture->m_Width), static_cast<float>(texture->m_Height) };
+        m_MenuFlipMarks.assign( count, 0 );
+        unsigned fixed = 0;
+        for (std::size_t t = 0; t + 2 < m_BatchIndices.size(); t += 3)
+        {
+            const std::size_t index[3] = { m_BatchIndices[t], m_BatchIndices[t + 1], m_BatchIndices[t + 2] };
+            if (index[0] >= count || index[1] >= count || index[2] >= count)
+                return;
+            for (int axis = 0; axis < 2; ++axis)
+            {
+                const auto position = [axis]( const TlVertex & p ) { return axis == 0 ? p.m_X : p.m_Y; };
+                const auto coord = [axis]( const TlVertex & p ) { return axis == 0 ? p.m_U0 : p.m_V0; };
+                float low = 1e30f, high = -1e30f;
+                for (const std::size_t i : index)
+                {
+                    low = std::min( low, position( m_BatchVertices[i] ) );
+                    high = std::max( high, position( m_BatchVertices[i] ) );
+                }
+                if (high - low < 1.0f)
+                    continue;
+                float at_low = 0.0f, at_high = 0.0f;
+                bool seen_low = false, seen_high = false, aligned = true, half = true;
+                for (const std::size_t i : index)
+                {
+                    const float p = position( m_BatchVertices[i] );
+                    const float c = coord( m_BatchVertices[i] );
+                    const float texels = c * size[axis];
+                    half = half && std::fabs( texels - std::floor( texels ) - 0.5f ) < 0.01f;
+                    const bool on_low = std::fabs( p - low ) < 0.05f;
+                    if (!on_low && std::fabs( p - high ) >= 0.05f)
+                    {
+                        aligned = false;
+                        break;
+                    }
+                    float & edge = on_low ? at_low : at_high;
+                    bool & seen = on_low ? seen_low : seen_high;
+                    if (seen && std::fabs( edge - c ) * size[axis] > 0.01f)
+                    {
+                        aligned = false;
+                        break;
+                    }
+                    edge = c;
+                    seen = true;
+                }
+                // Pictures drawn as polygons (lower main menu oval: three triangles cut to the oval, corners inside the picture) are
+                // checked by their linear mapping instead: mirrored at the original size the coordinate falls one texel per game
+                // pixel along the axis, stays the same across it, and coordinate + position sits on half a texel (measured
+                // 250.5 + 320.01; plain 187 - 256.01). Also for triangles with a single corner on the far edge, which pass the edge
+                // test but have no half texel there.
+                const bool by_edges = aligned && half && seen_low && seen_high && at_low > at_high;
+                bool clipped = false;
+                if (!by_edges)
+                {
+                    const TlVertex & a = m_BatchVertices[index[0]];
+                    const TlVertex & b = m_BatchVertices[index[1]];
+                    const TlVertex & c = m_BatchVertices[index[2]];
+                    const float along[3] = { position( a ), position( b ), position( c ) };
+                    const float across[3] = { axis == 0 ? a.m_Y : a.m_X, axis == 0 ? b.m_Y : b.m_X, axis == 0 ? c.m_Y : c.m_X };
+                    const float texels[3] = { coord( a ) * size[axis], coord( b ) * size[axis], coord( c ) * size[axis] };
+                    const float p1 = along[1] - along[0], q1 = across[1] - across[0], t1 = texels[1] - texels[0];
+                    const float p2 = along[2] - along[0], q2 = across[2] - across[0], t2 = texels[2] - texels[0];
+                    const float det = p1 * q2 - p2 * q1;
+                    if (std::fabs( det ) > 1.0f)
+                    {
+                        const float per_along = (t1 * q2 - t2 * q1) / det;
+                        const float per_across = (p1 * t2 - p2 * t1) / det;
+                        const float sum = texels[0] + along[0];
+                        clipped = std::fabs( per_along + 1.0f ) < 0.01f && std::fabs( per_across ) < 0.01f &&
+                            std::fabs( sum - std::floor( sum ) - 0.5f ) < 0.1f;
+                    }
+                }
+                if (clipped)
+                {
+                    for (const std::size_t i : index)
+                        m_MenuFlipMarks[i] |= static_cast<std::uint8_t>(1u << axis);
+                    ++fixed;
+                    continue;
+                }
+                if (!aligned || !half || !seen_low || !seen_high || at_low <= at_high)
+                    continue;
+                for (const std::size_t i : index)
+                    m_MenuFlipMarks[i] |= static_cast<std::uint8_t>(1u << axis);
+                ++fixed;
+            }
+        }
+        if (fixed == 0)
+            return;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            if (m_MenuFlipMarks[i] & 1u)
+                m_BatchVertices[i].m_U0 += 0.5f / size[0];
+            if (m_MenuFlipMarks[i] & 2u)
+                m_BatchVertices[i].m_V0 += 0.5f / size[1];
+        }
+        const unsigned before = m_MenuFlipFixed;
+        m_MenuFlipFixed += fixed;
+        for (unsigned mark = 1; mark <= m_MenuFlipFixed && mark <= 100000u; mark *= 10)
+            if (before < mark)
+            {
+                Log( "MenuFlipFix: %u mirrored menu triangles shifted by half a texel (texture %dx%d)", m_MenuFlipFixed, texture->m_Width,
+                    texture->m_Height );
+                break;
+            }
+    }
+
+
     void Driver::Flush()
     {
         if (m_BatchIndices.empty() || m_BatchVertices.empty() || !m_FrameView || !m_VertexBuffer || !m_IndexBuffer)
@@ -4022,6 +4152,9 @@ namespace dx11z
             m_BatchIndices.clear();
             return;
         }
+
+        if (m_ConfigMenuFlipFix)
+            MenuFlipFix();
 
         const std::size_t vertex_count = m_BatchVertices.size();
         const std::size_t index_count = m_BatchIndices.size();
